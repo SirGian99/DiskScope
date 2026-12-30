@@ -1,7 +1,5 @@
 import Foundation
 
-/// Metadata stored alongside a cached tree, used to judge whether the cache is
-/// still trustworthy without re-walking the whole disk.
 struct CacheMeta {
     let targetPath: String
     let scanDate: Date
@@ -10,29 +8,13 @@ struct CacheMeta {
 }
 
 struct LoadedCache {
-    let root: FileNode
+    let store: TreeStore
     let meta: CacheMeta
 }
 
-/// Persists a scanned tree to Application Support and reloads it quickly.
-///
-/// Format is a compact, hand-rolled binary blob (Codable/JSON would be far too
-/// large and slow for millions of nodes). Layout:
-///
-///   magic "DSC1" | version u32 | scanDate f64 | capacity i64 | free i64
-///   targetPath (u16 len + utf8) | tree (pre-order)
-///
-/// Each node: name (u16 len + utf8) | flags u8 | size i64 | mtime i64 | childCount u32
 enum DiskCache {
-    private static let magic: [UInt8] = Array("DSC1".utf8)
-    // v2: trees are now inode-deduplicated (firmlink/hardlink aware). Older
-    // caches predate dedup and are discarded on load so a fresh scan runs.
-    private static let version: UInt32 = 2
-
-    private static let flagDir: UInt8 = 1 << 0
-    private static let flagInaccessible: UInt8 = 1 << 1
-
-    // MARK: - Location
+    private static let magic: [UInt8] = Array("DSC3".utf8)
+    private static let version: UInt32 = 3
 
     private static func cacheDirectory() -> URL? {
         guard let base = try? FileManager.default.url(
@@ -49,8 +31,6 @@ enum DiskCache {
         return dir.appendingPathComponent(String(format: "%016llx.dscache", key))
     }
 
-    /// Stable 64-bit hash for the cache filename (path is also stored in the
-    /// header and re-checked on load, so collisions can't cause a wrong load).
     private static func fnv1a(_ s: String) -> UInt64 {
         var hash: UInt64 = 0xcbf29ce484222325
         for byte in s.utf8 {
@@ -62,95 +42,173 @@ enum DiskCache {
 
     // MARK: - Save
 
-    static func save(root: FileNode, meta: CacheMeta) {
+    static func save(store: TreeStore, meta: CacheMeta, cancelled: () -> Bool) {
         guard let url = cacheURL(for: URL(fileURLWithPath: meta.targetPath)) else { return }
+        let tempURL = url.deletingLastPathComponent()
+            .appendingPathComponent(url.lastPathComponent + ".tmp-\(getpid())")
+        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        guard fd >= 0 else { return }
+        var ok = false
+        defer {
+            close(fd)
+            if !ok { unlink(tempURL.path) }
+        }
 
-        var data = Data()
-        data.reserveCapacity(8 * 1024 * 1024)
-        data.append(contentsOf: magic)
-        append(&data, version)
-        append(&data, meta.scanDate.timeIntervalSince1970.bitPattern)
-        append(&data, UInt64(bitPattern: meta.capacityBytes))
-        append(&data, UInt64(bitPattern: meta.freeBytes))
-        appendString(&data, meta.targetPath)
-        writeNode(root, into: &data)
+        var header = Data()
+        header.append(contentsOf: magic)
+        append(&header, version)
+        append(&header, meta.scanDate.timeIntervalSince1970.bitPattern)
+        append(&header, UInt64(bitPattern: meta.capacityBytes))
+        append(&header, UInt64(bitPattern: meta.freeBytes))
+        let pathBytes = Array(meta.targetPath.utf8)
+        append(&header, UInt16(min(pathBytes.count, Int(UInt16.max))))
+        header.append(contentsOf: pathBytes.prefix(Int(UInt16.max)))
+        append(&header, UInt32(store.nodeCount))
+        append(&header, UInt32(store.nameCount))
 
-        try? data.write(to: url, options: .atomic)
+        guard writeAll(fd: fd, header: header, cancelled: cancelled) else { return }
+        var writeOK = true
+        store.withRawBuffers { nodes, nodeCount, names, nameCount in
+            if nodeCount > 0 {
+                writeOK = writeAll(fd: fd, ptr: UnsafeRawPointer(nodes),
+                                   count: nodeCount * TreeStore.nodeStride, cancelled: cancelled)
+            }
+            if writeOK && nameCount > 0 {
+                writeOK = writeAll(fd: fd, ptr: UnsafeRawPointer(names),
+                                   count: nameCount, cancelled: cancelled)
+            }
+        }
+        guard writeOK, !cancelled() else { return }
+        guard rename(tempURL.path, url.path) == 0 else { return }
+        ok = true
     }
 
-    private static func writeNode(_ node: FileNode, into data: inout Data) {
-        appendString(&data, node.name)
-        var flags: UInt8 = 0
-        if node.isDirectory { flags |= flagDir }
-        if node.inaccessible { flags |= flagInaccessible }
-        data.append(flags)
-        append(&data, UInt64(bitPattern: node.size))
-        append(&data, UInt64(bitPattern: node.mtime))
-        append(&data, UInt32(node.children.count))
-        for child in node.children {
-            writeNode(child, into: &data)
+    private static func cleanupTempFiles(for url: URL) {
+        let dir = url.deletingLastPathComponent()
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+        for name in entries where name.contains(".tmp-") {
+            try? FileManager.default.removeItem(atPath: dir.appendingPathComponent(name).path)
         }
+    }
+
+    private static func writeAll(fd: Int32, header: Data, cancelled: () -> Bool) -> Bool {
+        header.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            return writeAll(fd: fd, ptr: base, count: raw.count, cancelled: cancelled)
+        }
+    }
+
+    private static func writeAll(fd: Int32, ptr: UnsafeRawPointer, count: Int, cancelled: () -> Bool) -> Bool {
+        let chunk = 4 * 1024 * 1024
+        var offset = 0
+        while offset < count {
+            if cancelled() { return false }
+            let n = min(chunk, count - offset)
+            let written = write(fd, ptr.advanced(by: offset), n)
+            if written < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            offset += written
+        }
+        return true
     }
 
     // MARK: - Load
 
     static func load(target: URL) -> LoadedCache? {
-        guard let url = cacheURL(for: target),
-              let data = try? Data(contentsOf: url) else { return nil }
+        guard let url = cacheURL(for: target) else { return nil }
+        cleanupTempFiles(for: url)
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { return nil }
+        let fileSize = Int(st.st_size)
+        guard fileSize >= 34 else { return nil }
 
-        return data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> LoadedCache? in
-            guard let base = raw.baseAddress, raw.count > 4 else { return nil }
-            var cursor = 0
-
-            for byte in magic {
-                if raw[cursor] != byte { return nil }
-                cursor += 1
-            }
-            let fileVersion = readU32(base, &cursor)
-            guard fileVersion == version else { return nil }
-
-            let scanDate = Date(timeIntervalSince1970: Double(bitPattern: readU64(base, &cursor)))
-            let capacity = Int64(bitPattern: readU64(base, &cursor))
-            let free = Int64(bitPattern: readU64(base, &cursor))
-            guard let storedPath = readString(base, &cursor, limit: raw.count) else { return nil }
-
-            // Guard against hash collisions.
-            guard storedPath == target.standardizedFileURL.path else { return nil }
-
-            let root = readNode(base, &cursor, limit: raw.count,
-                                parent: nil, rootURL: target)
-            let meta = CacheMeta(targetPath: storedPath, scanDate: scanDate,
-                                 capacityBytes: capacity, freeBytes: free)
-            return LoadedCache(root: root, meta: meta)
+        var headerData = [UInt8](repeating: 0, count: 34)
+        guard readExact(fd: fd, ptr: &headerData, count: 34) else { return nil }
+        var magicMatches = true
+        for i in 0..<4 where headerData[i] != magic[i] { magicMatches = false }
+        let headerVersion = headerData[4..<8].withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) }
+        if magicMatches && headerVersion != version {
+            unlink(url.path)
+            return nil
         }
+        var parsed: (scanDate: Double, capacity: Int64, free: Int64, pathLen: Int)?
+        headerData.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress, raw.count >= 34 else { return }
+            for i in 0..<4 where raw[i] != magic[i] { return }
+            var cursor = 4
+            guard readU32(base, &cursor) == version else { return }
+            let dateBits = readU64(base, &cursor)
+            let cap = Int64(bitPattern: readU64(base, &cursor))
+            let free = Int64(bitPattern: readU64(base, &cursor))
+            let pathLen = Int(readU16(base, &cursor))
+            parsed = (Double(bitPattern: dateBits), cap, free, pathLen)
+        }
+        guard let header = parsed else { return nil }
+        guard header.pathLen <= 4096, fileSize >= 34 + header.pathLen + 8 else { return nil }
+        var pathBytes = [UInt8](repeating: 0, count: header.pathLen)
+        guard readExact(fd: fd, ptr: &pathBytes, count: header.pathLen) else { return nil }
+        guard let storedPath = String(bytes: pathBytes, encoding: .utf8),
+              storedPath == target.standardizedFileURL.path else { return nil }
+        var countBytes = [UInt8](repeating: 0, count: 8)
+        guard readExact(fd: fd, ptr: &countBytes, count: 8) else { return nil }
+        var nodeCount = 0
+        var nameCount = 0
+        countBytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var cursor = 0
+            nodeCount = Int(readU32(base, &cursor))
+            nameCount = Int(readU32(base, &cursor))
+        }
+        let offset = 34 + header.pathLen + 8
+        guard nodeCount > 0, nodeCount < 1_000_000_000, nameCount >= 0, nameCount < 4_000_000_000,
+              offset + nodeCount * TreeStore.nodeStride + nameCount == fileSize else { return nil }
+
+        let nodeBuf = UnsafeMutablePointer<TreeStore.Node>.allocate(capacity: nodeCount)
+        guard readExact(fd: fd, ptr: nodeBuf, count: nodeCount * TreeStore.nodeStride) else {
+            nodeBuf.deallocate()
+            return nil
+        }
+        let nameBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: max(nameCount, 1))
+        if nameCount > 0, !readExact(fd: fd, ptr: nameBuf, count: nameCount) {
+            nodeBuf.deallocate()
+            nameBuf.deallocate()
+            return nil
+        }
+        let store = TreeStore()
+        store.adopt(nodes: nodeBuf, nodeCount: nodeCount, names: nameBuf, nameCount: nameCount)
+        let meta = CacheMeta(targetPath: storedPath,
+                             scanDate: Date(timeIntervalSince1970: header.scanDate),
+                             capacityBytes: header.capacity, freeBytes: header.free)
+        return LoadedCache(store: store, meta: meta)
     }
 
-    private static func readNode(_ base: UnsafeRawPointer, _ cursor: inout Int, limit: Int,
-                                 parent: FileNode?, rootURL: URL?) -> FileNode {
-        let name = readString(base, &cursor, limit: limit) ?? ""
-        let flags = base.load(fromByteOffset: cursor, as: UInt8.self); cursor += 1
-        let size = Int64(bitPattern: readU64(base, &cursor))
-        let mtime = Int64(bitPattern: readU64(base, &cursor))
-        let childCount = Int(readU32(base, &cursor))
-
-        let node = FileNode(name: name,
-                            isDirectory: flags & flagDir != 0,
-                            parent: parent,
-                            rootURL: rootURL)
-        node.size = size
-        node.mtime = mtime
-        node.inaccessible = flags & flagInaccessible != 0
-        node.scanned = true
-
-        if childCount > 0 {
-            var children: [FileNode] = []
-            children.reserveCapacity(childCount)
-            for _ in 0..<childCount {
-                children.append(readNode(base, &cursor, limit: limit, parent: node, rootURL: nil))
+    private static func readExact(fd: Int32, ptr: UnsafeMutableRawPointer, count: Int) -> Bool {
+        var offset = 0
+        while offset < count {
+            let n = read(fd, ptr.advanced(by: offset), count - offset)
+            if n <= 0 {
+                if n < 0 && errno == EINTR { continue }
+                return false
             }
-            node.children = children
+            offset += n
         }
-        return node
+        return true
+    }
+
+    private static func readExact<T>(fd: Int32, ptr: UnsafeMutablePointer<T>, count: Int) -> Bool {
+        readExact(fd: fd, ptr: UnsafeMutableRawPointer(ptr), count: count)
+    }
+
+    private static func readExact(fd: Int32, ptr: inout [UInt8], count: Int) -> Bool {
+        ptr.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            return readExact(fd: fd, ptr: base, count: count)
+        }
     }
 
     // MARK: - Primitive encode/decode
@@ -159,15 +217,12 @@ enum DiskCache {
         var v = value.littleEndian
         withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
     }
+
     private static func append(_ data: inout Data, _ value: UInt64) {
         var v = value.littleEndian
         withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
     }
-    private static func appendString(_ data: inout Data, _ s: String) {
-        let bytes = Array(s.utf8.prefix(0xFFFF))
-        append(&data, UInt16(bytes.count))
-        data.append(contentsOf: bytes)
-    }
+
     private static func append(_ data: inout Data, _ value: UInt16) {
         var v = value.littleEndian
         withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
@@ -178,22 +233,16 @@ enum DiskCache {
         cursor += 2
         return UInt16(littleEndian: v)
     }
+
     private static func readU32(_ base: UnsafeRawPointer, _ cursor: inout Int) -> UInt32 {
         let v = base.loadUnaligned(fromByteOffset: cursor, as: UInt32.self)
         cursor += 4
         return UInt32(littleEndian: v)
     }
+
     private static func readU64(_ base: UnsafeRawPointer, _ cursor: inout Int) -> UInt64 {
         let v = base.loadUnaligned(fromByteOffset: cursor, as: UInt64.self)
         cursor += 8
         return UInt64(littleEndian: v)
-    }
-    private static func readString(_ base: UnsafeRawPointer, _ cursor: inout Int, limit: Int) -> String? {
-        let count = Int(readU16(base, &cursor))
-        guard cursor + count <= limit else { return nil }
-        let s = String(bytes: UnsafeRawBufferPointer(start: base.advanced(by: cursor), count: count),
-                       encoding: .utf8)
-        cursor += count
-        return s
     }
 }

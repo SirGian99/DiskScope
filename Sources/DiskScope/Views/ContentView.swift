@@ -2,7 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject var coordinator: ScanCoordinator
-    @State private var selection: [FileNode] = []
+    @State private var selection: [Int32] = []
 
     var body: some View {
         VStack(spacing: 0) {
@@ -10,8 +10,8 @@ struct ContentView: View {
             Divider()
 
             Group {
-                if let root = coordinator.root {
-                    MillerColumnsView(root: root, selection: $selection)
+                if let rootID = coordinator.rootID {
+                    MillerColumnsView(rootID: rootID, selection: $selection)
                 } else {
                     EmptyStateView()
                 }
@@ -27,19 +27,18 @@ struct ContentView: View {
         .navigationTitle(title)
         .onChange(of: coordinator.scanTarget) { _, _ in selection = [] }
         .onChange(of: selection) { _, newValue in
-            // When browsing a cached tree, revalidate each folder we open so
-            // anything changed on disk since the cache is refreshed in place.
-            if let tip = newValue.last, tip.isDirectory {
+            if let tip = newValue.last, coordinator.isDirectory(tip) {
                 coordinator.revalidateOnNavigate(tip)
             }
         }
     }
 
     private var title: String {
-        guard let root = coordinator.root, coordinator.capacityBytes > 0 else {
-            return coordinator.root?.name ?? "DiskScope"
+        let rootName = coordinator.rootID.flatMap { coordinator.row($0)?.name } ?? "DiskScope"
+        guard coordinator.rootID != nil, coordinator.capacityBytes > 0 else {
+            return rootName
         }
         let used = max(0, coordinator.capacityBytes - coordinator.freeBytes)
-        return "\(root.name) — \(ByteFormat.string(used)) used of \(ByteFormat.string(coordinator.capacityBytes))"
+        return "\(rootName) — \(ByteFormat.string(used)) used of \(ByteFormat.string(coordinator.capacityBytes))"
     }
 }
