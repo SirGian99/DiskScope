@@ -42,8 +42,9 @@ struct ColumnView: View {
             .overlay(alignment: .center) {
                 if nodes.isEmpty {
                     let inaccessible = parentRow?.inaccessible ?? false
+                    let listed = parentRow?.listed ?? true
                     let scanned = parentRow?.scanned ?? true
-                    Text(inaccessible ? "No access" : (scanned ? "Empty" : "Scanning…"))
+                    Text(inaccessible ? "No access" : (!listed ? "Loading…" : (scanned ? "Empty" : "Scanning…")))
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
