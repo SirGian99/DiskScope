@@ -1,15 +1,15 @@
 import SwiftUI
 
-/// A single column showing the (size-sorted) children of one directory.
 struct ColumnView: View {
     @EnvironmentObject var coordinator: ScanCoordinator
-    let parent: FileNode
+    let parent: Int32
     let depth: Int
-    @Binding var selection: [FileNode]
+    @Binding var selection: [Int32]
 
     var body: some View {
         let nodes = coordinator.sortedChildren(of: parent)
         let maxSize = nodes.first?.size ?? 0
+        let parentRow = coordinator.row(parent)
 
         ScrollViewReader { proxy in
             ScrollView {
@@ -18,14 +18,16 @@ struct ColumnView: View {
                         RowView(
                             node: node,
                             fraction: fraction(of: node, max: maxSize),
-                            isSelected: depth < selection.count && selection[depth] === node,
-                            isTip: selection.last === node
+                            isSelected: depth < selection.count && selection[depth] == node.id,
+                            isTip: selection.last == node.id
                         )
                         .id(node.id)
                         .contentShape(Rectangle())
                         .onTapGesture { select(node) }
                         .contextMenu {
-                            Button("Copy Path") { FileActions.copyPath(node.url) }
+                            Button("Copy Path") {
+                                FileActions.copyPath(URL(fileURLWithPath: coordinator.path(of: node.id)))
+                            }
                         }
                     }
                 }
@@ -34,12 +36,14 @@ struct ColumnView: View {
             .onChange(of: selection) { _, _ in
                 guard depth < selection.count else { return }
                 withAnimation(.easeOut(duration: 0.12)) {
-                    proxy.scrollTo(selection[depth].id, anchor: .center)
+                    proxy.scrollTo(selection[depth], anchor: .center)
                 }
             }
             .overlay(alignment: .center) {
                 if nodes.isEmpty {
-                    Text(parent.inaccessible ? "No access" : (parent.scanned ? "Empty" : "Scanning…"))
+                    let inaccessible = parentRow?.inaccessible ?? false
+                    let scanned = parentRow?.scanned ?? true
+                    Text(inaccessible ? "No access" : (scanned ? "Empty" : "Scanning…"))
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
@@ -49,12 +53,12 @@ struct ColumnView: View {
         .background(Theme.columnBackground)
     }
 
-    private func fraction(of node: FileNode, max: Int64) -> Double {
+    private func fraction(of node: NodeRow, max: Int64) -> Double {
         guard max > 0, node.size > 0 else { return 0 }
         return log(Double(node.size) + 1) / log(Double(max) + 1)
     }
 
-    private func select(_ node: FileNode) {
-        selection = Array(selection.prefix(depth)) + [node]
+    private func select(_ node: NodeRow) {
+        selection = Array(selection.prefix(depth)) + [node.id]
     }
 }

@@ -1,14 +1,17 @@
 import SwiftUI
 
-/// Bottom bar: disk capacity gauge, the selected item, and actions.
 struct BottomBar: View {
     @EnvironmentObject var coordinator: ScanCoordinator
-    @Binding var selection: [FileNode]
+    @Binding var selection: [Int32]
     @State private var confirmTrash = false
     @State private var trashError: String?
     @State private var didCopy = false
 
-    private var tip: FileNode? { selection.last }
+    private var tip: Int32? { selection.last }
+
+    private var tipRow: NodeRow? {
+        tip.flatMap { coordinator.row($0) }
+    }
 
     var body: some View {
         HStack(alignment: .center, spacing: 16) {
@@ -17,14 +20,14 @@ struct BottomBar: View {
 
             Spacer(minLength: 8)
 
-            if let tip {
+            if let tip, let row = tipRow {
                 VStack(spacing: 1) {
-                    Text(tip.name)
+                    Text(row.name)
                         .font(.system(size: 12, weight: .medium))
                         .lineLimit(1)
-                    Text(ByteFormat.string(tip.size))
+                    Text(ByteFormat.string(row.size))
                         .font(.system(size: 14, weight: .semibold).monospacedDigit())
-                    Text(tip.url.path)
+                    Text(coordinator.path(of: tip))
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -51,7 +54,9 @@ struct BottomBar: View {
                 .help("Copy the full path to the clipboard")
 
                 Button {
-                    if let url = tip?.url { FileActions.reveal(url) }
+                    if let tip {
+                        FileActions.reveal(URL(fileURLWithPath: coordinator.path(of: tip)))
+                    }
                 } label: {
                     Label("Reveal", systemImage: "magnifyingglass")
                 }
@@ -95,10 +100,9 @@ struct BottomBar: View {
         }
     }
 
-    /// Copies the selected item's path and flashes a confirmation on the button.
     private func copyPath() {
-        guard let url = tip?.url else { return }
-        FileActions.copyPath(url)
+        guard let tip else { return }
+        FileActions.copyPath(URL(fileURLWithPath: coordinator.path(of: tip)))
         didCopy = true
         Task {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
@@ -107,18 +111,18 @@ struct BottomBar: View {
     }
 
     private var trashPrompt: String {
-        guard let tip else { return "" }
-        return "Move “\(tip.name)” (\(ByteFormat.string(tip.size))) to the Trash?"
+        guard let row = tipRow else { return "" }
+        return "Move “\(row.name)” (\(ByteFormat.string(row.size))) to the Trash?"
     }
 
     private func performTrash() {
-        guard let node = tip else { return }
-        let url = node.url
+        guard let id = tip else { return }
+        let url = URL(fileURLWithPath: coordinator.path(of: id))
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 try FileActions.moveToTrash(url)
                 DispatchQueue.main.async {
-                    coordinator.removeFromTree(node)
+                    coordinator.removeFromTree(id)
                     if !selection.isEmpty { selection.removeLast() }
                 }
             } catch {
@@ -128,7 +132,6 @@ struct BottomBar: View {
     }
 }
 
-/// A thin used/free capacity gauge.
 private struct CapacityBar: View {
     let used: Int64
     let total: Int64

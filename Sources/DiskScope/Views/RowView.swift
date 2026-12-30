@@ -1,16 +1,13 @@
 import SwiftUI
 
-/// One entry in a column: a colored size, the name, an optional proportional
-/// bar behind it, and a chevron for directories.
 struct RowView: View {
-    let node: FileNode
-    let fraction: Double      // log-scaled size relative to the column max
-    let isSelected: Bool      // part of the current selection path
-    let isTip: Bool           // the deepest (active) selection
+    let node: NodeRow
+    let fraction: Double
+    let isSelected: Bool
+    let isTip: Bool
 
     var body: some View {
         ZStack(alignment: .leading) {
-            // Faint proportional bar — a quick visual cue of relative size.
             GeometryReader { geo in
                 RoundedRectangle(cornerRadius: 3)
                     .fill(Theme.barColor.opacity(0.13))
@@ -18,7 +15,6 @@ struct RowView: View {
             }
             .allowsHitTesting(false)
 
-            // Selection highlight: blue for the active tip, faint gray otherwise.
             if isTip {
                 RoundedRectangle(cornerRadius: 5).fill(Color.accentColor)
             } else if isSelected {

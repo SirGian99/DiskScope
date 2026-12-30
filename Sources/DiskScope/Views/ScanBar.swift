@@ -3,7 +3,7 @@ import SwiftUI
 /// Top bar: volume picker, rescan, cache-freshness banner, and live progress.
 struct ScanBar: View {
     @EnvironmentObject var coordinator: ScanCoordinator
-    @Binding var selection: [FileNode]
+    @Binding var selection: [Int32]
     @State private var volumes: [Volume] = []
 
     var body: some View {
@@ -21,7 +21,7 @@ struct ScanBar: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "externaldrive.fill")
-                    Text(coordinator.root?.name ?? "Select Volume")
+                    Text(rootName)
                         .fontWeight(.medium)
                     Image(systemName: "chevron.down").font(.system(size: 9))
                 }
@@ -110,6 +110,10 @@ struct ScanBar: View {
         if panel.runModal() == .OK, let url = panel.url {
             open(url)
         }
+    }
+
+    private var rootName: String {
+        coordinator.rootID.flatMap { coordinator.row($0)?.name } ?? "Select Volume"
     }
 
     private static func relative(_ date: Date) -> String {

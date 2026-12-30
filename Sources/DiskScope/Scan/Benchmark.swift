@@ -33,7 +33,7 @@ enum Benchmark {
         }
         let elapsed = Date().timeIntervalSince(start)
 
-        let total = coordinator.root?.size ?? 0
+        let total = coordinator.rootID.flatMap { coordinator.row($0)?.size } ?? 0
         let items = coordinator.filesScanned
         let rate = elapsed > 0 ? Double(items) / elapsed : 0
 
@@ -43,9 +43,9 @@ enum Benchmark {
         print("total:     \(ByteFormat.string(total))  (\(total) bytes)")
         print("           compare with: du -sk \"\(path)\"  (× 1024)")
 
-        if args.contains("--tree"), let root = coordinator.root {
+        if args.contains("--tree"), let rootID = coordinator.rootID {
             print("\ntop-level children (size · name):")
-            for child in coordinator.sortedChildren(of: root).prefix(24) {
+            for child in coordinator.sortedChildren(of: rootID).prefix(24) {
                 print(String(format: "  %10@  %@", ByteFormat.string(child.size), child.name))
             }
         }
@@ -65,7 +65,7 @@ enum Benchmark {
         cold.open(url)
         pump(until: { cold.phase == .done || cold.phase == .cancelled })
         let coldElapsed = Date().timeIntervalSince(t)
-        let coldTotal = cold.root?.size ?? 0
+        let coldTotal = cold.rootID.flatMap { cold.row($0)?.size } ?? 0
         // Let the async cache write finish.
         pump(for: 1.5)
 
@@ -75,7 +75,7 @@ enum Benchmark {
         warm.open(url)
         pump(until: { warm.phase == .done || warm.phase == .cancelled })
         let warmElapsed = Date().timeIntervalSince(t)
-        let warmTotal = warm.root?.size ?? 0
+        let warmTotal = warm.rootID.flatMap { warm.row($0)?.size } ?? 0
 
         print("[cache test] \(path)")
         print(String(format: "  cold (scan+save): %.3f s   total: %@", coldElapsed, ByteFormat.string(coldTotal)))

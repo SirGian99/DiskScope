@@ -1,17 +1,14 @@
 import SwiftUI
 
-/// The horizontally-scrolling cascade of columns. Each selected directory adds
-/// a column to its right. Handles keyboard navigation for the whole cascade.
 struct MillerColumnsView: View {
     @EnvironmentObject var coordinator: ScanCoordinator
-    let root: FileNode
-    @Binding var selection: [FileNode]
+    let rootID: Int32
+    @Binding var selection: [Int32]
 
-    /// (parent directory, depth) for each visible column.
-    private var columns: [(parent: FileNode, depth: Int)] {
-        var result: [(FileNode, Int)] = [(root, 0)]
-        for (i, node) in selection.enumerated() {
-            if node.isDirectory { result.append((node, i + 1)) } else { break }
+    private var columns: [(parent: Int32, depth: Int)] {
+        var result: [(Int32, Int)] = [(rootID, 0)]
+        for (i, id) in selection.enumerated() {
+            if coordinator.isDirectory(id) { result.append((id, i + 1)) } else { break }
         }
         return result.map { (parent: $0.0, depth: $0.1) }
     }
@@ -47,21 +44,26 @@ struct MillerColumnsView: View {
 
     private func moveSelection(by delta: Int) {
         let depth = max(0, selection.count - 1)
-        let parent = selection.isEmpty ? root : (selection.last?.parent ?? root)
+        let parent: Int32
+        if let last = selection.last {
+            parent = coordinator.parent(of: last) ?? rootID
+        } else {
+            parent = rootID
+        }
         let siblings = coordinator.sortedChildren(of: parent)
         guard !siblings.isEmpty else { return }
 
         let currentIndex = selection.isEmpty
             ? (delta > 0 ? -1 : 0)
-            : (siblings.firstIndex(where: { $0 === selection.last }) ?? 0)
+            : (siblings.firstIndex(where: { $0.id == selection.last }) ?? 0)
         let newIndex = min(max(currentIndex + delta, 0), siblings.count - 1)
-        selection = Array(selection.prefix(depth)) + [siblings[newIndex]]
+        selection = Array(selection.prefix(depth)) + [siblings[newIndex].id]
     }
 
     private func descend() {
         guard let tip = selection.last else { moveSelection(by: 1); return }
-        guard tip.isDirectory, let first = coordinator.sortedChildren(of: tip).first else { return }
-        selection.append(first)
+        guard coordinator.isDirectory(tip), let first = coordinator.sortedChildren(of: tip).first else { return }
+        selection.append(first.id)
     }
 
     private func ascend() {
