@@ -7,6 +7,8 @@ struct NodeRow: Identifiable {
     let isDirectory: Bool
     let inaccessible: Bool
     let scanned: Bool
+    let listed: Bool
+    let calculating: Bool
 }
 
 final class TreeStore {
@@ -26,6 +28,7 @@ final class TreeStore {
     static let flagDirectory: UInt8 = 1
     static let flagScanned: UInt8 = 2
     static let flagInaccessible: UInt8 = 4
+    static let flagListed: UInt8 = 8
 
     static let nodeStride = MemoryLayout<Node>.stride
 

@@ -179,6 +179,12 @@ enum DiskCache {
             nameBuf.deallocate()
             return nil
         }
+        for i in 0..<nodeCount {
+            if nodeBuf[i].flags & TreeStore.flagDirectory != 0 {
+                nodeBuf[i].flags |= TreeStore.flagListed
+            }
+            nodeBuf[i].flags |= TreeStore.flagScanned
+        }
         let store = TreeStore()
         store.adopt(nodes: nodeBuf, nodeCount: nodeCount, names: nameBuf, nameCount: nameCount)
         let meta = CacheMeta(targetPath: storedPath,

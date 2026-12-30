@@ -22,10 +22,11 @@ struct RowView: View {
             }
 
             HStack(spacing: 8) {
-                Text(ByteFormat.string(node.size))
+                Text((node.calculating ? "≥ " : "") + ByteFormat.string(node.size))
                     .font(.system(size: 12, weight: .regular).monospacedDigit())
                     .foregroundStyle(Color.sizeHeat(fraction: fraction, selected: isTip))
-                    .frame(width: 74, alignment: .trailing)
+                    .frame(width: 82, alignment: .trailing)
+                    .help(node.calculating ? "Still calculating" : "")
 
                 Text(node.name)
                     .font(.system(size: 12.5))

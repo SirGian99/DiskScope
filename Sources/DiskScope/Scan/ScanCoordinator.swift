@@ -10,8 +10,8 @@ private final class VisitedDirs {
     private let lock = NSLock()
     private var set: Set<DirKey>
 
-    init(_ initial: Set<DirKey> = []) {
-        set = initial
+    init(_ initial: [DirKey] = []) {
+        set = Set(initial)
     }
 
     func claimAll(_ keys: [(dev: Int32, ino: UInt64)]) -> [Bool] {
@@ -21,6 +21,131 @@ private final class VisitedDirs {
         return keys.map { key in
             guard key.ino != 0 else { return true }
             return set.insert(DirKey(dev: key.dev, ino: key.ino)).inserted
+        }
+    }
+}
+
+private final class ScanPool {
+    private let condition = NSCondition()
+    private let queue = DispatchQueue(label: "io.diskscope.pool", qos: .userInitiated, attributes: .concurrent)
+    private let workerCount: Int
+    private let process: (Int32) -> [Int32]
+    private let onIdle: () -> Void
+    private var priorityStack: [Int32] = []
+    private var normalStack: [Int32] = []
+    private var busy = 0
+    private var workers = 0
+    private var stopped = false
+    private var idleReported = true
+
+    init(workerCount: Int, process: @escaping (Int32) -> [Int32], onIdle: @escaping () -> Void) {
+        self.workerCount = workerCount
+        self.process = process
+        self.onIdle = onIdle
+    }
+
+    var isIdle: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return priorityStack.isEmpty && normalStack.isEmpty && busy == 0 && workers == 0
+    }
+
+    func push(_ ids: [Int32], priority: Bool) {
+        guard !ids.isEmpty else { return }
+        condition.lock()
+        guard !stopped else { condition.unlock(); return }
+        if priority {
+            priorityStack.append(contentsOf: ids)
+        } else {
+            normalStack.append(contentsOf: ids)
+        }
+        idleReported = false
+        if workers == 0 {
+            for _ in 0..<workerCount {
+                workers += 1
+                queue.async { [weak self] in self?.workerLoop() }
+            }
+        }
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func promote(_ ids: [Int32]) {
+        guard !ids.isEmpty else { return }
+        condition.lock()
+        guard !stopped else { condition.unlock(); return }
+        let idSet = Set(ids)
+        priorityStack.removeAll { idSet.contains($0) }
+        normalStack.removeAll { idSet.contains($0) }
+        priorityStack.append(contentsOf: ids)
+        idleReported = false
+        if workers == 0 {
+            for _ in 0..<workerCount {
+                workers += 1
+                queue.async { [weak self] in self?.workerLoop() }
+            }
+        }
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func stop() {
+        condition.lock()
+        stopped = true
+        priorityStack.removeAll()
+        normalStack.removeAll()
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    private func workerLoop() {
+        while true {
+            condition.lock()
+            while !stopped && priorityStack.isEmpty && normalStack.isEmpty && busy > 0 {
+                condition.wait()
+            }
+            if stopped {
+                workers -= 1
+                condition.broadcast()
+                condition.unlock()
+                return
+            }
+            let priority: Bool
+            let id: Int32
+            if let p = priorityStack.popLast() {
+                id = p
+                priority = true
+            } else if let n = normalStack.popLast() {
+                id = n
+                priority = false
+            } else {
+                workers -= 1
+                var notify = false
+                if workers == 0 && !idleReported {
+                    idleReported = true
+                    notify = true
+                }
+                condition.broadcast()
+                condition.unlock()
+                if notify { onIdle() }
+                return
+            }
+            busy += 1
+            condition.unlock()
+
+            let subdirs = process(id)
+
+            condition.lock()
+            if !stopped {
+                if priority {
+                    priorityStack.append(contentsOf: subdirs)
+                } else {
+                    normalStack.append(contentsOf: subdirs)
+                }
+            }
+            busy -= 1
+            condition.broadcast()
+            condition.unlock()
         }
     }
 }
@@ -49,11 +174,18 @@ final class ScanCoordinator: ObservableObject {
 
     private let treeLock = NSLock()
     private let workQueue = DispatchQueue(label: "io.diskscope.scan", qos: .userInitiated)
-    private let poolQueue = DispatchQueue(label: "io.diskscope.pool", qos: .userInitiated, attributes: .concurrent)
     private let workerCount = max(4, min(16, ProcessInfo.processInfo.activeProcessorCount))
 
     private var store: TreeStore?
     private var rootPath = "/"
+    private var rootDeviceID: Int32 = 0
+    private var visited = VisitedDirs()
+    private var pool: ScanPool?
+    private var poolGeneration = 0
+    private var queuedDirs = Set<Int32>()
+    private var priorityRequested = Set<Int32>()
+    private var focusRequested = Set<Int32>()
+    private var processingDirs = Set<Int32>()
 
     private var generation = 0
     private var cancelRequested = false
@@ -64,28 +196,68 @@ final class ScanCoordinator: ObservableObject {
 
     private var treeIsFromCache = false
     private var cacheMeta: CacheMeta?
-    private var refreshingNodes = Set<Int32>()
+    private var cacheDirty = false
     private var saveEpoch = 0
     private var saveWorkItem: DispatchWorkItem?
 
     // MARK: - Reading
 
     func sortedChildren(of id: Int32) -> [NodeRow] {
-        treeLock.lock()
-        guard let store else { treeLock.unlock(); return [] }
         var rows: [NodeRow] = []
-        var child = store.node(id).firstChild
+        var toEnqueue: [Int32] = []
+        treeLock.lock()
+        guard let store, id >= 0, Int(id) < store.nodeCount else {
+            treeLock.unlock()
+            return []
+        }
+        let parent = store.node(id)
+        let parentIsDir = parent.flags & TreeStore.flagDirectory != 0
+        let parentScanned = parent.flags & TreeStore.flagScanned != 0
+        var needsFocus = false
+        if parentIsDir && parent.flags & TreeStore.flagInaccessible == 0 {
+            if parent.flags & TreeStore.flagListed == 0 {
+                needsFocus = true
+            } else if !parentScanned {
+                var c = parent.firstChild
+                while c >= 0 {
+                    let cn = store.node(c)
+                    if cn.flags & TreeStore.flagDirectory != 0, cn.flags & TreeStore.flagScanned == 0 {
+                        if cn.flags & TreeStore.flagListed == 0 {
+                            toEnqueue.append(c)
+                        } else {
+                            var g = cn.firstChild
+                            while g >= 0 {
+                                let gn = store.node(g)
+                                if gn.flags & TreeStore.flagDirectory != 0,
+                                   gn.flags & TreeStore.flagScanned == 0,
+                                   gn.flags & TreeStore.flagListed == 0 {
+                                    toEnqueue.append(g)
+                                }
+                                g = gn.nextSibling
+                            }
+                        }
+                    }
+                    c = cn.nextSibling
+                }
+            }
+        }
+        var child = parent.firstChild
         while child >= 0 {
             let n = store.node(child)
+            let isDir = n.flags & TreeStore.flagDirectory != 0
             rows.append(NodeRow(id: child,
                                 name: store.name(child),
                                 size: n.size,
-                                isDirectory: n.flags & TreeStore.flagDirectory != 0,
+                                isDirectory: isDir,
                                 inaccessible: n.flags & TreeStore.flagInaccessible != 0,
-                                scanned: n.flags & TreeStore.flagScanned != 0))
+                                scanned: n.flags & TreeStore.flagScanned != 0,
+                                listed: n.flags & TreeStore.flagListed != 0,
+                                calculating: isDir && n.flags & TreeStore.flagScanned == 0))
             child = n.nextSibling
         }
         treeLock.unlock()
+        if needsFocus { focusEnqueue(id) }
+        if !toEnqueue.isEmpty { enqueue(toEnqueue, priority: true) }
         rows.sort { a, b in
             a.size != b.size ? a.size > b.size
                 : a.name.localizedStandardCompare(b.name) == .orderedAscending
@@ -98,12 +270,15 @@ final class ScanCoordinator: ObservableObject {
         defer { treeLock.unlock() }
         guard let store, id >= 0, Int(id) < store.nodeCount else { return nil }
         let n = store.node(id)
+        let isDir = n.flags & TreeStore.flagDirectory != 0
         return NodeRow(id: id,
                        name: store.name(id),
                        size: n.size,
-                       isDirectory: n.flags & TreeStore.flagDirectory != 0,
+                       isDirectory: isDir,
                        inaccessible: n.flags & TreeStore.flagInaccessible != 0,
-                       scanned: n.flags & TreeStore.flagScanned != 0)
+                       scanned: n.flags & TreeStore.flagScanned != 0,
+                       listed: n.flags & TreeStore.flagListed != 0,
+                       calculating: isDir && n.flags & TreeStore.flagScanned == 0)
     }
 
     func isDirectory(_ id: Int32) -> Bool {
@@ -180,10 +355,17 @@ final class ScanCoordinator: ObservableObject {
     func cancel() {
         treeLock.lock()
         cancelRequested = true
+        let p = pool
+        pool = nil
+        queuedDirs.removeAll()
+        priorityRequested.removeAll()
+        focusRequested.removeAll()
         treeLock.unlock()
+        p?.stop()
+        phase = .cancelled
     }
 
-    // MARK: - Full scan
+    // MARK: - Full / lazy scan
 
     private func startScan(_ target: URL, generation gen: Int) {
         let displayName = (try? target.resourceValues(forKeys: [.volumeNameKey]))?.volumeName
@@ -196,11 +378,20 @@ final class ScanCoordinator: ObservableObject {
 
         treeLock.lock()
         saveEpoch += 1
+        let oldPool = pool
+        pool = nil
+        processingDirs.removeAll()
+        queuedDirs.removeAll()
+        priorityRequested.removeAll()
+        focusRequested.removeAll()
         store = newStore
         rootPath = target.standardizedFileURL.path
-        refreshingNodes.removeAll()
+        rootDeviceID = identity.dev
+        visited = VisitedDirs(identity.ino != 0 ? [DirKey(dev: identity.dev, ino: identity.ino)] : [])
         treeIsFromCache = false
+        cacheDirty = false
         treeLock.unlock()
+        oldPool?.stop()
 
         self.rootID = rootID
         scanTarget = target
@@ -209,98 +400,133 @@ final class ScanCoordinator: ObservableObject {
         resetProgress()
         readCapacity(of: target)
 
-        let visited = VisitedDirs(identity.ino != 0 ? [DirKey(dev: identity.dev, ino: identity.ino)] : [])
+        enqueue([rootID], priority: false)
+    }
 
-        runPool(initial: [rootID], visited: visited, rootDeviceID: identity.dev,
-                stopAt: rootID,
-                shouldContinue: { [weak self] in self?.isCurrent(gen) ?? false }) { [weak self] in
-            guard let self else { return }
-            let cancelled = self.wasCancelled()
-            let (f, b) = self.progressSnapshot()
-            let capacity = self.readLiveCapacity(of: target)
+    // MARK: - Work scheduling
+
+    private func enqueue(_ ids: [Int32], priority: Bool) {
+        var toPush: [Int32] = []
+        var targetPool: ScanPool?
+        var gen = 0
+        treeLock.lock()
+        if let store {
+            for id in ids {
+                guard id >= 0, Int(id) < store.nodeCount else { continue }
+                let n = store.node(id)
+                guard n.flags & TreeStore.flagDirectory != 0,
+                      n.flags & TreeStore.flagListed == 0,
+                      n.flags & TreeStore.flagInaccessible == 0,
+                      !processingDirs.contains(id) else { continue }
+                if priority {
+                    guard !priorityRequested.contains(id) else { continue }
+                    priorityRequested.insert(id)
+                } else {
+                    guard !queuedDirs.contains(id) else { continue }
+                    queuedDirs.insert(id)
+                }
+                toPush.append(id)
+            }
+            if !toPush.isEmpty {
+                if cancelRequested { cancelRequested = false }
+                saveEpoch += 1
+                gen = generation
+                if let existing = pool, poolGeneration == gen {
+                    targetPool = existing
+                } else {
+                    let p = ScanPool(workerCount: workerCount,
+                                     process: { [weak self] id in self?.processDirectory(id) ?? [] },
+                                     onIdle: { [weak self] in self?.poolDidIdle(gen) })
+                    pool = p
+                    poolGeneration = gen
+                    targetPool = p
+                }
+            }
+        }
+        treeLock.unlock()
+        guard let targetPool, !toPush.isEmpty else { return }
+        targetPool.push(toPush, priority: priority)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isCurrent(gen) else { return }
+            if self.phase != .scanning { self.phase = .scanning }
+        }
+    }
+
+    private func focusEnqueue(_ id: Int32) {
+        var targetPool: ScanPool?
+        var gen = 0
+        var shouldPromote = false
+        treeLock.lock()
+        if let store, id >= 0, Int(id) < store.nodeCount {
+            let n = store.node(id)
+            if n.flags & TreeStore.flagDirectory != 0,
+               n.flags & TreeStore.flagListed == 0,
+               n.flags & TreeStore.flagInaccessible == 0,
+               !processingDirs.contains(id),
+               !focusRequested.contains(id) {
+                focusRequested.insert(id)
+                if cancelRequested { cancelRequested = false }
+                saveEpoch += 1
+                gen = generation
+                if let existing = pool, poolGeneration == gen {
+                    targetPool = existing
+                } else {
+                    let p = ScanPool(workerCount: workerCount,
+                                     process: { [weak self] id in self?.processDirectory(id) ?? [] },
+                                     onIdle: { [weak self] in self?.poolDidIdle(gen) })
+                    pool = p
+                    poolGeneration = gen
+                    targetPool = p
+                }
+                shouldPromote = true
+            }
+        }
+        treeLock.unlock()
+        guard shouldPromote, let targetPool else { return }
+        targetPool.promote([id])
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isCurrent(gen) else { return }
+            if self.phase != .scanning { self.phase = .scanning }
+        }
+    }
+
+    private func poolDidIdle(_ gen: Int) {
+        treeLock.lock()
+        guard gen == generation, let store, let currentPool = pool, currentPool.isIdle else {
+            treeLock.unlock()
+            return
+        }
+        let cancelled = cancelRequested
+        let rootScanned = store.nodeCount > 0 && store.node(0).flags & TreeStore.flagScanned != 0
+        let fromCache = treeIsFromCache
+        let dirty = cacheDirty
+        cacheDirty = false
+        if rootScanned && !cancelled { store.shrink() }
+        let (f, b) = (bgFiles, bgBytes)
+        treeLock.unlock()
+        guard !cancelled else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isCurrent(gen) else { return }
             self.treeLock.lock()
-            self.store?.shrink()
+            let stillIdle = self.generation == gen && !self.cancelRequested && (self.pool?.isIdle ?? false)
             self.treeLock.unlock()
-            DispatchQueue.main.async {
-                guard self.isCurrent(gen) else { return }
-                self.treeLock.lock()
-                if let store = self.store {
-                    var n = store.node(rootID)
-                    n.flags |= TreeStore.flagScanned
-                    store.setNode(rootID, n)
-                }
-                self.treeLock.unlock()
-                self.filesScanned = f
-                self.bytesScanned = b
-                self.phase = cancelled ? .cancelled : .done
-                self.refreshTick &+= 1
-                if !cancelled {
-                    self.freshness = .live
-                    self.saveCache(target: target, capacity: capacity.total, free: capacity.free)
-                }
+            guard stillIdle else { return }
+            self.filesScanned = f
+            self.bytesScanned = b
+            self.phase = .done
+            self.refreshTick &+= 1
+            guard rootScanned else { return }
+            if fromCache {
+                if dirty, let target = self.scanTarget { self.scheduleCacheSave(target: target) }
+            } else if let target = self.scanTarget {
+                let capacity = self.readLiveCapacity(of: target)
+                self.freshness = .live
+                self.saveCache(target: target, capacity: capacity.total, free: capacity.free)
             }
         }
     }
 
-    // MARK: - Worker pool
-
-    private func runPool(initial: [Int32],
-                         visited: VisitedDirs,
-                         rootDeviceID: Int32,
-                         stopAt: Int32,
-                         shouldContinue: @escaping () -> Bool,
-                         completion: @escaping () -> Void) {
-        let condition = NSCondition()
-        var queue = initial
-        var head = 0
-        var busy = 0
-        let group = DispatchGroup()
-
-        func worker() {
-            while true {
-                condition.lock()
-                while head >= queue.count && busy > 0 && shouldContinue() {
-                    condition.wait()
-                }
-                if !shouldContinue() {
-                    condition.broadcast()
-                    condition.unlock()
-                    return
-                }
-                if head >= queue.count && busy == 0 {
-                    condition.broadcast()
-                    condition.unlock()
-                    return
-                }
-                let id = queue[head]
-                head += 1
-                if head > 8192 && head * 2 > queue.count {
-                    queue.removeFirst(head)
-                    head = 0
-                }
-                busy += 1
-                condition.unlock()
-
-                let subdirs = self.processDirectory(id, visited: visited, rootDeviceID: rootDeviceID,
-                                                    stopAt: stopAt, shouldContinue: shouldContinue)
-
-                condition.lock()
-                queue.append(contentsOf: subdirs)
-                busy -= 1
-                condition.broadcast()
-                condition.unlock()
-            }
-        }
-
-        for _ in 0..<workerCount {
-            group.enter()
-            poolQueue.async {
-                worker()
-                group.leave()
-            }
-        }
-        group.notify(queue: workQueue) { completion() }
-    }
+    // MARK: - Directory processing
 
     private struct PendingChild {
         let name: String
@@ -310,13 +536,26 @@ final class ScanCoordinator: ObservableObject {
         let mtime: Int64
     }
 
-    private func processDirectory(_ id: Int32, visited: VisitedDirs, rootDeviceID: Int32,
-                                  stopAt: Int32, shouldContinue: () -> Bool) -> [Int32] {
-        if !shouldContinue() { return [] }
-
+    private func processDirectory(_ id: Int32) -> [Int32] {
         treeLock.lock()
-        guard let store = store else { treeLock.unlock(); return [] }
+        queuedDirs.remove(id)
+        priorityRequested.remove(id)
+        focusRequested.remove(id)
+        guard let store = store, id >= 0, Int(id) < store.nodeCount else {
+            treeLock.unlock()
+            return []
+        }
+        var node = store.node(id)
+        if node.flags & TreeStore.flagDirectory == 0
+            || node.flags & TreeStore.flagListed != 0
+            || processingDirs.contains(id)
+            || (node.parent < 0 && id != 0) {
+            treeLock.unlock()
+            return []
+        }
+        processingDirs.insert(id)
         let path = pathLocked(id)
+        let device = rootDeviceID
         treeLock.unlock()
 
         let entries: [DirEntry]
@@ -327,11 +566,14 @@ final class ScanCoordinator: ObservableObject {
             entries = Self.fallbackList(URL(fileURLWithPath: path))
         case .denied:
             treeLock.lock()
-            var n = store.node(id)
-            n.flags |= TreeStore.flagInaccessible | TreeStore.flagScanned
-            store.setNode(id, n)
+            processingDirs.remove(id)
+            if let store = self.store, id >= 0, Int(id) < store.nodeCount {
+                var nn = store.node(id)
+                nn.flags |= TreeStore.flagInaccessible | TreeStore.flagScanned | TreeStore.flagListed
+                store.setNode(id, nn)
+            }
             treeLock.unlock()
-            completeSubtree(id, stopAt: stopAt)
+            completeSubtree(id)
             return []
         }
 
@@ -345,8 +587,8 @@ final class ScanCoordinator: ObservableObject {
 
         for entry in entries {
             if entry.isDirectory {
-                if !crossMountPoints, rootDeviceID != 0,
-                   entry.deviceID != 0, entry.deviceID != rootDeviceID {
+                if !crossMountPoints, device != 0,
+                   entry.deviceID != 0, entry.deviceID != device {
                     continue
                 }
                 pending.append(PendingChild(name: entry.name, isDirectory: true,
@@ -365,32 +607,33 @@ final class ScanCoordinator: ObservableObject {
         let claimed = visited.claimAll(claims)
         for i in pending.indices where pendingClaimIndex[i] >= 0 {
             let isClaimed = claimed[pendingClaimIndex[i]]
-            if !isClaimed {
-                pending[i] = PendingChild(name: pending[i].name, isDirectory: true,
-                                          scanned: true, size: 0, mtime: pending[i].mtime)
-            } else {
-                pending[i] = PendingChild(name: pending[i].name, isDirectory: true,
-                                          scanned: false, size: 0, mtime: pending[i].mtime)
-            }
+            pending[i] = PendingChild(name: pending[i].name, isDirectory: true,
+                                      scanned: !isClaimed, size: 0, mtime: pending[i].mtime)
         }
 
         var subdirs: [Int32] = []
         treeLock.lock()
-        var parentNode = store.node(id)
+        processingDirs.remove(id)
+        guard let store2 = self.store, id >= 0, Int(id) < store2.nodeCount else {
+            treeLock.unlock()
+            return []
+        }
+        var parentNode = store2.node(id)
+        let orphaned = parentNode.parent < 0 && id != 0
         var first: Int32 = -1
         var last: Int32 = -1
         for child in pending {
             var flags: UInt8 = 0
             if child.isDirectory { flags |= TreeStore.flagDirectory }
             if child.scanned { flags |= TreeStore.flagScanned }
-            let cid = store.allocateNode(name: child.name, parent: id, flags: flags,
-                                         size: child.size, mtime: child.mtime)
+            let cid = store2.allocateNode(name: child.name, parent: id, flags: flags,
+                                          size: child.size, mtime: child.mtime)
             if first < 0 {
                 first = cid
             } else {
-                var ln = store.node(last)
+                var ln = store2.node(last)
                 ln.nextSibling = cid
-                store.setNode(last, ln)
+                store2.setNode(last, ln)
             }
             last = cid
             if child.isDirectory && !child.scanned {
@@ -399,30 +642,45 @@ final class ScanCoordinator: ObservableObject {
         }
         parentNode.firstChild = first
         parentNode.pending = UInt32(subdirs.count)
-        parentNode.size += fileBytes
-        store.setNode(id, parentNode)
+        parentNode.flags |= TreeStore.flagListed
+        store2.setNode(id, parentNode)
+        addSizeLocked(store2, id, fileBytes)
         treeLock.unlock()
 
         publishProgress(id: id, files: fileCount, bytes: fileBytes)
 
+        if orphaned { return [] }
         if subdirs.isEmpty {
-            completeSubtree(id, stopAt: stopAt)
+            completeSubtree(id)
         }
         return subdirs
     }
 
-    private func completeSubtree(_ id: Int32, stopAt: Int32) {
+    private func addSizeLocked(_ store: TreeStore, _ id: Int32, _ delta: Int64) {
+        guard delta != 0 else { return }
+        var cur = id
+        while cur >= 0 {
+            var n = store.node(cur)
+            n.size += delta
+            store.setNode(cur, n)
+            cur = n.parent
+        }
+    }
+
+    private func completeSubtree(_ id: Int32) {
         treeLock.lock()
-        guard let store = store else { treeLock.unlock(); return }
+        guard let store = store, id >= 0, Int(id) < store.nodeCount else {
+            treeLock.unlock()
+            return
+        }
         var current = id
         var cn = store.node(current)
         cn.flags |= TreeStore.flagScanned
         store.setNode(current, cn)
-        while current != stopAt {
+        while true {
             let p = store.node(current).parent
             if p < 0 { break }
             var pn = store.node(p)
-            pn.size += store.node(current).size
             if pn.pending > 0 { pn.pending -= 1 }
             if pn.pending == 0 {
                 pn.flags |= TreeStore.flagScanned
@@ -439,13 +697,23 @@ final class ScanCoordinator: ObservableObject {
     // MARK: - Cache: apply + validate
 
     private func applyLoadedCache(_ cache: LoadedCache, target: URL) {
+        let identity = Self.identity(of: target.path)
         treeLock.lock()
         saveEpoch += 1
+        let oldPool = pool
+        pool = nil
+        processingDirs.removeAll()
+        queuedDirs.removeAll()
+        priorityRequested.removeAll()
+        focusRequested.removeAll()
         store = cache.store
         rootPath = target.standardizedFileURL.path
+        rootDeviceID = identity.dev
+        visited = VisitedDirs(identity.ino != 0 ? [DirKey(dev: identity.dev, ino: identity.ino)] : [])
         treeIsFromCache = true
-        refreshingNodes.removeAll()
+        cacheDirty = false
         treeLock.unlock()
+        oldPool?.stop()
 
         cacheMeta = cache.meta
         rootID = 0
@@ -474,7 +742,7 @@ final class ScanCoordinator: ObservableObject {
         let n = store.node(id)
         guard n.flags & TreeStore.flagDirectory != 0,
               n.flags & TreeStore.flagInaccessible == 0,
-              !refreshingNodes.contains(id),
+              n.flags & TreeStore.flagScanned != 0,
               let target = scanTarget else {
             treeLock.unlock()
             return
@@ -487,57 +755,46 @@ final class ScanCoordinator: ObservableObject {
         workQueue.async { [weak self] in
             guard let self else { return }
             guard let liveMtime = Self.directoryMtime(path), liveMtime != cachedMtime else { return }
-            self.refreshSubtree(id, path: path, newMtime: liveMtime, generation: gen, target: target)
+            self.refreshSubtree(id, path: path, newMtime: liveMtime, gen: gen, target: target)
         }
     }
 
-    private func refreshSubtree(_ id: Int32, path: String, newMtime: Int64, generation gen: Int, target: URL) {
+    private func refreshSubtree(_ id: Int32, path: String, newMtime: Int64, gen: Int, target: URL) {
         let identity = Self.identity(of: path)
-
         treeLock.lock()
-        guard gen == generation, let store, !refreshingNodes.contains(id),
-              id >= 0, Int(id) < store.nodeCount else {
+        guard gen == generation, let store, id >= 0, Int(id) < store.nodeCount else {
             treeLock.unlock()
             return
         }
-        refreshingNodes.insert(id)
-        saveEpoch += 1
         var n = store.node(id)
+        guard n.flags & TreeStore.flagScanned != 0 else {
+            treeLock.unlock()
+            return
+        }
         let oldSize = n.size
+        var p = n.parent
+        while p >= 0 {
+            var pn = store.node(p)
+            pn.size -= oldSize
+            store.setNode(p, pn)
+            p = pn.parent
+        }
         _ = store.freeSubtree(id)
         n = store.node(id)
         n.firstChild = -1
         n.pending = 0
         n.size = 0
         n.mtime = newMtime
-        n.flags &= ~TreeStore.flagScanned
+        n.flags &= ~(TreeStore.flagScanned | TreeStore.flagListed | TreeStore.flagInaccessible)
         n.flags |= TreeStore.flagDirectory
         store.setNode(id, n)
+        if rootDeviceID == 0 { rootDeviceID = identity.dev }
+        visited = VisitedDirs(identity.ino != 0 ? [DirKey(dev: identity.dev, ino: identity.ino)] : [])
+        cacheDirty = true
+        saveEpoch += 1
         treeLock.unlock()
-
-        runPool(initial: [id], visited: VisitedDirs(), rootDeviceID: identity.dev,
-                stopAt: id,
-                shouldContinue: { [weak self] in self?.isCurrent(gen) ?? false }) { [weak self] in
-            guard let self else { return }
-            self.treeLock.lock()
-            let stillCurrent = gen == self.generation
-            if stillCurrent, let store = self.store {
-                let newSize = store.node(id).size
-                var p = store.node(id).parent
-                while p >= 0 {
-                    var pn = store.node(p)
-                    pn.size += (newSize - oldSize)
-                    store.setNode(p, pn)
-                    p = pn.parent
-                }
-            }
-            self.refreshingNodes.remove(id)
-            let shouldSave = stillCurrent && self.refreshingNodes.isEmpty
-            self.treeLock.unlock()
-            guard stillCurrent else { return }
-            DispatchQueue.main.async { self.refreshTick &+= 1 }
-            if shouldSave { self.scheduleCacheSave(target: target) }
-        }
+        enqueue([id], priority: true)
+        DispatchQueue.main.async { [weak self] in self?.refreshTick &+= 1 }
     }
 
     // MARK: - Cache: save
@@ -604,12 +861,6 @@ final class ScanCoordinator: ObservableObject {
         return gen == generation && !cancelRequested
     }
 
-    private func wasCancelled() -> Bool {
-        treeLock.lock()
-        defer { treeLock.unlock() }
-        return cancelRequested
-    }
-
     // MARK: - Progress
 
     private func resetProgress() {
@@ -645,12 +896,6 @@ final class ScanCoordinator: ObservableObject {
             self.currentPath = p
             self.refreshTick &+= 1
         }
-    }
-
-    private func progressSnapshot() -> (Int, Int64) {
-        treeLock.lock()
-        defer { treeLock.unlock() }
-        return (bgFiles, bgBytes)
     }
 
     // MARK: - Capacity helpers
@@ -689,6 +934,7 @@ final class ScanCoordinator: ObservableObject {
     // MARK: - Tree edit (after trashing)
 
     func removeFromTree(_ id: Int32) {
+        var shouldSave = false
         treeLock.lock()
         if let store, id > 0, Int(id) < store.nodeCount {
             let n = store.node(id)
@@ -712,19 +958,33 @@ final class ScanCoordinator: ObservableObject {
                 }
                 let removedSize = n.size
                 var a = p
+                var fixPending = true
                 while a >= 0 {
                     var an = store.node(a)
                     an.size -= removedSize
+                    if fixPending {
+                        if an.pending > 0 { an.pending -= 1 }
+                        if an.pending == 0 {
+                            an.flags |= TreeStore.flagScanned
+                        } else {
+                            fixPending = false
+                        }
+                    }
                     store.setNode(a, an)
                     a = an.parent
                 }
             }
-            _ = store.freeSubtree(id)
+            var orphan = store.node(id)
+            orphan.parent = -1
+            orphan.nextSibling = -1
+            store.setNode(id, orphan)
+            cacheDirty = true
             saveEpoch += 1
+            shouldSave = store.node(0).flags & TreeStore.flagScanned != 0
         }
         treeLock.unlock()
         refreshTick &+= 1
-        if let target = scanTarget {
+        if shouldSave, let target = scanTarget {
             scheduleCacheSave(target: target)
         }
     }
